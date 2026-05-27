@@ -1,7 +1,38 @@
 use git2::{CredentialType, FetchOptions, Repository};
-use std::{path::Path, result::Result};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+    result::Result,
+};
 
 use crate::error::Fallible;
+
+fn is_ssh_remote(url: &str) -> bool {
+    url.starts_with("git@") || url.starts_with("ssh://")
+}
+
+fn run_git(args: &[&str], cwd: Option<&Path>) -> Fallible<()> {
+    let mut cmd = Command::new("git");
+    cmd.args(args);
+    if let Some(path) = cwd {
+        cmd.current_dir(path);
+    }
+
+    let output = cmd.output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let msg = if stderr.trim().is_empty() {
+        stdout.trim().to_owned()
+    } else {
+        stderr.trim().to_owned()
+    };
+    Err(git2::Error::from_str(msg.as_str()).into())
+}
 
 fn fetch_options(proxy: Option<&str>) -> FetchOptions<'static> {
     let mut fo = FetchOptions::new();
@@ -12,8 +43,32 @@ fn fetch_options(proxy: Option<&str>) -> FetchOptions<'static> {
             let user = username.unwrap_or("git");
             let cfg = &(git2::Config::open_default()?);
 
+            let home_dir = || -> Option<PathBuf> {
+                env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
+            };
+
             if cred.contains(CredentialType::USERNAME) {
                 git2::Cred::username(user)
+            } else if cred.contains(CredentialType::SSH_KEY)
+                || cred.contains(CredentialType::SSH_MEMORY)
+            {
+                git2::Cred::ssh_key_from_agent(user).or_else(|_| {
+                    let home = home_dir()
+                        .ok_or_else(|| git2::Error::from_str("cannot locate home directory"))?;
+
+                    let mut key_path = home.join(".ssh").join("id_ed25519");
+                    if !key_path.exists() {
+                        key_path = home.join(".ssh").join("id_rsa");
+                    }
+
+                    if !key_path.exists() {
+                        return Err(git2::Error::from_str("no SSH private key available"));
+                    }
+
+                    git2::Cred::ssh_key(user, None, &key_path, None)
+                })
             } else if cred.contains(CredentialType::USER_PASS_PLAINTEXT) {
                 git2::Cred::credential_helper(cfg, url, username)
             } else if cred.contains(CredentialType::DEFAULT) {
@@ -46,6 +101,10 @@ where
     S: AsRef<str>,
     P: AsRef<Path>,
 {
+    if is_ssh_remote(remote_url.as_ref()) {
+        return run_git(&["clone", remote_url.as_ref(), &path.as_ref().display().to_string()], None);
+    }
+
     let proxy = proxy.as_ref().map(|s| s.as_ref());
     let mut repo_builder = git2::build::RepoBuilder::new();
     repo_builder.fetch_options(fetch_options(proxy));
@@ -62,8 +121,20 @@ where
     P: AsRef<Path>,
     S: AsRef<str>,
 {
-    let proxy = proxy.as_ref().map(|s| s.as_ref());
     let repo = Repository::open(path.as_ref())?;
+    let remote_url = repo
+        .find_remote("origin")?
+        .url()
+        .map(|s| s.to_owned())
+        .unwrap_or_default();
+
+    if is_ssh_remote(remote_url.as_str()) {
+        run_git(&["fetch", "origin"], Some(path.as_ref()))?;
+        run_git(&["reset", "--hard", "HEAD"], Some(path.as_ref()))?;
+        return Ok(());
+    }
+
+    let proxy = proxy.as_ref().map(|s| s.as_ref());
     let mut origin = repo.find_remote("origin")?;
 
     // fetch all refs

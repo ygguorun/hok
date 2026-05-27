@@ -136,10 +136,10 @@ impl BucketUpdateUI {
                     .unwrap()
                     .execute(Print(format!("{} {}\n", name, "Ok".green())))
                     .unwrap(),
-                BucketState::Failed(_err) => stdout
+                BucketState::Failed(err) => stdout
                     .execute(Clear(ClearType::CurrentLine))
                     .unwrap()
-                    .execute(Print(format!("{} {}\n", name, "Err".red())))
+                    .execute(Print(format!("{} {}: {}\n", name, "Err".red(), err)))
                     .unwrap(),
             };
         }
